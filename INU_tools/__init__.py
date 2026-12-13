@@ -409,9 +409,11 @@ from .tools.col_light import (
 )
 # UV Tools: import module for mutable globals, classes separately
 from .tools import uv_tools as _uv
+from .tools.uv_snap_gizmo import INU_GGT_uv_grid_move
 from .tools.uv_tools import (
     GTATOOLS_OT_toggle_uv_editor, GTATOOLS_OT_toggle_uv_grid,
     GTATOOLS_OT_randomize_uv_grid, GTATOOLS_OT_snap_uv_to_grid,
+    GTATOOLS_OT_uv_grid_vertex_move,
     GTATOOLS_OT_uv_fit_grid_scale, GTATOOLS_OT_uv_texel_density,
     GTATOOLS_OT_set_uv_align, GTATOOLS_PT_uv_tools_panel,
     GTATOOLS_OT_uv_anim_insert_key, GTATOOLS_OT_uv_anim_clear_keys,
@@ -3809,6 +3811,8 @@ classes = (
     GTATOOLS_OT_toggle_uv_grid,
     GTATOOLS_OT_randomize_uv_grid,
     GTATOOLS_OT_snap_uv_to_grid,
+    GTATOOLS_OT_uv_grid_vertex_move,
+    INU_GGT_uv_grid_move,
     GTATOOLS_OT_uv_fit_grid_scale,
     GTATOOLS_OT_uv_texel_density,
     GTATOOLS_OT_set_uv_align,
@@ -4874,6 +4878,23 @@ def register():
         kmi = km.keymap_items.new('gtatools.toggle_uv_editor', 'T', 'PRESS', shift=True)
         addon_keymaps.append((km, kmi))
 
+        km = kc.keymaps.new(name='UV Editor', space_type='EMPTY')
+        kmi = km.keymap_items.new('gtatools.uv_grid_vertex_move', 'G', 'PRESS', head=True)
+        addon_keymaps.append((km, kmi))
+
+        # Image Generic is dispatched before tool-specific transform keymaps.
+        km = kc.keymaps.new(name='Image Generic', space_type='IMAGE_EDITOR')
+        kmi = km.keymap_items.new('gtatools.uv_grid_vertex_move', 'G', 'PRESS', head=True)
+        addon_keymaps.append((km, kmi))
+
+        km = kc.keymaps.new(name='Image Editor Tool: Uv, Move', space_type='IMAGE_EDITOR')
+        kmi = km.keymap_items.new('gtatools.uv_grid_vertex_move', 'LEFTMOUSE', 'CLICK_DRAG', head=True)
+        kmi.properties.release_confirm = True
+        addon_keymaps.append((km, kmi))
+
+    from .tools.uv_snap_gizmo import start as start_uv_snap_gizmo
+    start_uv_snap_gizmo()
+
     # File > Export / Import menus
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
     bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
@@ -5430,6 +5451,9 @@ def unregister():
     _map_ops_mod._links_active = False
 
     # Remove UV grid draw handler
+    _uv.cancel_uv_vertex_move()
+    from .tools.uv_snap_gizmo import stop as stop_uv_snap_gizmo
+    stop_uv_snap_gizmo()
     if _uv._uv_grid_draw_handler is not None:
         bpy.types.SpaceImageEditor.draw_handler_remove(_uv._uv_grid_draw_handler, 'WINDOW')
         _uv._uv_grid_draw_handler = None

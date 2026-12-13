@@ -5,13 +5,268 @@ import bmesh
 import random
 import gpu
 import os
+import math
 from gpu_extras.batch import batch_for_shader
-from bpy.props import EnumProperty
+from bpy.props import EnumProperty, BoolProperty
 from .. import T
 from .compat import safe_icon, inu_icon, run_op_override
+from . import uv_snap_log as snaplog
 # Global variable for draw handler
 _uv_grid_draw_handler = None
 _uv_grid_visible = False
+_uv_vertex_move = None
+
+
+def cancel_uv_vertex_move():
+    if _uv_vertex_move is not None:
+        _uv_vertex_move._finish(restore=True)
+
+
+def _sync_uv_snap_gizmo():
+    from .uv_snap_gizmo import start
+    if not _uv_grid_visible:
+        cancel_uv_vertex_move()
+    start()
+
+
+class _UVLoopRef:
+    """Resolve live edit-mesh data after every depsgraph/redraw boundary.
+
+    Store topology indices and the map name, not BMesh/BMLoop/BMLoopUV handles:
+    evaluation can replace the edit BMesh while the modal operator is running.
+    """
+    def __init__(self, mesh, bm, face_index, corner_index, layer):
+        self.mesh, self.face_index, self.corner_index = mesh, face_index, corner_index
+        self.bm = bm  # Keep the Python BMesh owner alive while using loop wrappers.
+        self.layer_name = layer.name
+
+    def _data(self):
+        bm = self.bm
+        bm.faces.ensure_lookup_table()
+        layer = bm.loops.layers.uv[self.layer_name]
+        return bm.faces[self.face_index].loops[self.corner_index][layer]
+
+    @property
+    def uv(self):
+        return self._data().uv
+
+    @uv.setter
+    def uv(self, point):
+        self._data().uv = point
+
+
+def iter_visible_uv_loops(context):
+    """Use the same visible/selected UV data for movement and gizmo placement."""
+    sync = context.scene.tool_settings.use_uv_select_sync
+    for obj in context.objects_in_mode_unique_data:
+        if obj.type != 'MESH':
+            continue
+        bm = bmesh.from_edit_mesh(obj.data)
+        layer = bm.loops.layers.uv.active
+        if layer is None:
+            continue
+        for face_index, face in enumerate(bm.faces):
+            if face.hide or (not sync and not face.select):
+                continue
+            for corner_index, loop in enumerate(face.loops):
+                data = loop[layer]
+                selected = (loop.vert.select if sync else
+                            loop.uv_select_vert if hasattr(loop, 'uv_select_vert')
+                            else data.select)
+                yield obj.data, _UVLoopRef(obj.data, bm, face_index, corner_index, layer), selected
+
+
+def _refresh_uv_refs(selected):
+    # One live BMesh owner per mesh for the entire write/update/read operation.
+    live = {}
+    for ref, _ in selected:
+        key = ref.mesh.as_pointer()
+        if key not in live:
+            live[key] = bmesh.from_edit_mesh(ref.mesh)
+        ref.bm = live[key]
+
+
+class GTATOOLS_OT_uv_grid_vertex_move(bpy.types.Operator):
+    """Move selected UVs with vertex targets and the visible INU grid intersections."""
+    bl_idname = 'gtatools.uv_grid_vertex_move'
+    bl_label = 'INU: Move UV with Vertex Snap'
+    bl_options = {'REGISTER', 'UNDO', 'BLOCKING'}
+
+    axis: EnumProperty(items=[('FREE', 'Free', ''), ('X', 'X', ''), ('Y', 'Y', '')],
+                       default='FREE', options={'HIDDEN', 'SKIP_SAVE'})
+    release_confirm: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    @snaplog.trace_errors
+    def poll(cls, context):
+        tools = context.scene.tool_settings
+        result = bool(_uv_grid_visible and _uv_vertex_move is None
+                    and context.area and context.area.type == 'IMAGE_EDITOR'
+                    and context.space_data.mode == 'UV'
+                    and context.mode == 'EDIT_MESH'
+                    and 'VERTEX' in tools.snap_uv_element)
+        if _uv_grid_visible:
+            snaplog.state('MOVE_POLL', allowed=result, active=_uv_vertex_move is not None,
+                          mode=context.mode, area=getattr(context.area, 'type', None),
+                          region=getattr(context.region, 'type', None),
+                          space=getattr(context.space_data, 'mode', None),
+                          magnet=tools.use_snap_uv, snap=sorted(tools.snap_uv_element))
+        return result
+
+    @snaplog.trace_errors
+    def invoke(self, context, event):
+        global _uv_vertex_move
+        snaplog.log('INVOKE', event=event.type, value=event.value, axis=self.axis,
+                    release_confirm=self.release_confirm, mode=context.mode,
+                    region=getattr(context.region, 'type', None),
+                    objects=[o.name for o in context.objects_in_mode_unique_data],
+                    uv_sync=context.scene.tool_settings.use_uv_select_sync)
+        self._selected, vertices, self._meshes = [], [], []
+        for mesh, data, selected in iter_visible_uv_loops(context):
+            point = tuple(data.uv)
+            if selected:
+                self._selected.append((data, point))
+            else:
+                vertices.append(point)
+            if mesh not in self._meshes:
+                self._meshes.append(mesh)
+        snaplog.log('SELECTION', loops=len(self._selected), targets=len(vertices),
+                    meshes=[m.name for m in self._meshes],
+                    uv_layers=[(m.name, m.uv_layers.active.name if m.uv_layers.active else None)
+                               for m in self._meshes],
+                    first=tuple(self._selected[0][0].uv) if self._selected else None)
+        if not self._selected:
+            snaplog.log('CANCEL', reason='no selected UV loops')
+            self.report({'WARNING'}, T('Выделите UV-вершины!'))
+            return {'CANCELLED'}
+        self._sources = list(set(p for _, p in self._selected))
+        self._vertices = vertices
+        self._context = context
+        self._area = context.area
+        self._scene = context.scene
+        self._region = context.region
+        self._radius = 12 * context.preferences.system.ui_scale
+        self._anchor = self._mouse(event)
+        self._anchor_delta = self._raw = (0., 0.)
+        self._precision = bool(event.shift)
+        self._axis = {'X': 0, 'Y': 1}.get(self.axis)
+        self._numeric, self._hit = '', None
+        self._signature = None
+        _uv_vertex_move = self
+        context.window_manager.modal_handler_add(self)
+        context.area.header_text_set(T('UV: X/Y — ось; Enter — подтвердить; Esc — отменить'))
+        snaplog.log('START', anchor=self._anchor, radius=self._radius,
+                    region_size=(context.region.width, context.region.height))
+        return {'RUNNING_MODAL'}
+
+    def _mouse(self, event):
+        return self._region.view2d.region_to_view(event.mouse_region_x, event.mouse_region_y)
+
+    @snaplog.trace_errors
+    def _apply(self, event):
+        from .uv_snap_math import build_targets, snap_delta
+        _refresh_uv_refs(self._selected)
+        context = self._context
+        mouse = self._mouse(event)
+        factor = .1 if self._precision else 1.
+        self._raw = tuple(self._anchor_delta[i] + (mouse[i] - self._anchor[i]) * factor
+                          for i in range(2))
+        if bool(event.shift) != self._precision:
+            self._anchor, self._anchor_delta = mouse, self._raw
+            self._precision = bool(event.shift)
+        delta = tuple(v if self._axis is None or i == self._axis else 0.
+                      for i, v in enumerate(self._raw))
+        self._hit = None
+        if self._numeric:
+            try:
+                value = float(self._numeric)
+            except ValueError:
+                return
+            if self._axis is not None:
+                delta = tuple(value if i == self._axis else 0. for i in range(2))
+            else:
+                length = math.hypot(*delta)
+                delta = tuple(v / length * value for v in delta) if length else (value, 0.)
+        elif self._scene.tool_settings.use_snap_uv != bool(event.ctrl):
+            view = self._region.view2d
+            settings = self._scene.inu_settings
+            signature = (view.region_to_view(0, 0), view.region_to_view(100, 100),
+                         settings.gtatools_uv_grid_cols, settings.gtatools_uv_grid_rows)
+            project = lambda u, v: view.view_to_region(u, v, clip=False)
+            if signature != self._signature:
+                self._targets = build_targets(self._vertices, signature[2], signature[3],
+                                              project, self._radius)
+                self._signature = signature
+            delta, self._hit = snap_delta(self._sources, delta, self._targets,
+                                         project, self._radius, self._axis)
+        for data, original in self._selected:
+            data.uv = (original[0] + delta[0], original[1] + delta[1])
+        for mesh in self._meshes:
+            bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+            mesh.update_gpu_tag()
+        snaplog.rate('APPLY', mouse=(event.mouse_region_x, event.mouse_region_y),
+                     uv_mouse=mouse, raw=self._raw, delta=delta, axis=self._axis,
+                     numeric=self._numeric, hit=self._hit,
+                     first=tuple(self._selected[0][0].uv),
+                     layer=self._selected[0][0].layer_name,
+                     original=self._selected[0][1])
+        self._area.tag_redraw()
+
+    @snaplog.trace_errors
+    def modal(self, context, event):
+        snaplog.rate('EVENT', type=event.type, value=event.value, mode=context.mode,
+                     mouse=(event.mouse_region_x, event.mouse_region_y),
+                     ctrl=event.ctrl, shift=event.shift)
+        if not _uv_grid_visible or context.mode != 'EDIT_MESH':
+            self._finish(restore=True)
+            return {'CANCELLED'}
+        if event.type in {'ESC', 'RIGHTMOUSE'}:
+            self._finish(restore=True)
+            return {'CANCELLED'}
+        confirm = event.type in {'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS'
+        if event.type == 'LEFTMOUSE':
+            confirm = event.value == ('RELEASE' if self.release_confirm else 'PRESS')
+        if confirm:
+            self._apply(event)
+            self._finish()
+            return {'FINISHED'}
+        if event.value == 'PRESS':
+            if event.type in {'X', 'Y'}:
+                axis = 0 if event.type == 'X' else 1
+                self._axis = None if self._axis == axis else axis
+            elif event.type == 'BACK_SPACE':
+                self._numeric = self._numeric[:-1]
+            else:
+                char = getattr(event, 'unicode', '')
+                if char and char in '0123456789.,-':
+                    self._numeric += char.replace(',', '.')
+        if event.type in {'MOUSEMOVE', 'X', 'Y', 'BACK_SPACE', 'LEFT_SHIFT', 'RIGHT_SHIFT',
+                          'LEFT_CTRL', 'RIGHT_CTRL'} or event.value == 'PRESS':
+            self._apply(event)
+        return {'RUNNING_MODAL'}
+
+    def _finish(self, restore=False):
+        global _uv_vertex_move
+        snaplog.log('FINISH', restore=restore, raw=self._raw, hit=self._hit)
+        try:
+            if restore:
+                _refresh_uv_refs(self._selected)
+                for data, point in self._selected:
+                    data.uv = point
+                for mesh in self._meshes:
+                    if mesh.is_editmode:
+                        bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+                        mesh.update_gpu_tag()
+        except ReferenceError:
+            # The edit BMesh can disappear on an external mode change or file load.
+            pass
+        finally:
+            _uv_vertex_move = None
+            self._area.header_text_set(None)
+            self._area.tag_redraw()
+
+    def cancel(self, context):
+        self._finish(restore=True)
 
 
 def draw_uv_grid_callback():
@@ -90,6 +345,14 @@ def draw_uv_grid_callback():
 
     gpu.state.blend_set('NONE')
     gpu.state.line_width_set(1.0)
+    move = _uv_vertex_move
+    if move is not None and move._area == area and move._hit is not None:
+        x, y = view2d.view_to_region(*move._hit, clip=False)
+        circle = [(x + 5 * math.cos(i * math.tau / 16),
+                   y + 5 * math.sin(i * math.tau / 16)) for i in range(17)]
+        shader.bind()
+        shader.uniform_float('color', (1., 1., 1., 1.))
+        batch_for_shader(shader, 'LINE_STRIP', {'pos': circle}).draw(shader)
 
 
 class GTATOOLS_OT_toggle_uv_editor(bpy.types.Operator):
@@ -165,6 +428,10 @@ class GTATOOLS_OT_toggle_uv_grid(bpy.types.Operator):
         global _uv_grid_draw_handler, _uv_grid_visible
 
         _uv_grid_visible = not _uv_grid_visible
+        snaplog.log('GRID', visible=_uv_grid_visible, log_file=snaplog.PATH,
+                    blender=bpy.app.version_string, source=__file__)
+
+        _sync_uv_snap_gizmo()
 
         if _uv_grid_visible:
             if _uv_grid_draw_handler is None:

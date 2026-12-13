@@ -440,11 +440,38 @@ def _lod_file_base(models, base_name, renamed, lod_hd=None, notes=None):
     return name
 
 
+def _col_export_objects(col_obj, prim_index):
+    """COL mesh plus its child or loose imported sphere/box primitives.
+
+    Parent ownership wins over names; loose primitives use the same import
+    name and duplicate-suffix matching as Export to IMG. Old OBJ tags remain
+    supported, while DFF/animation frames and effects stay out of collision.
+    """
+    if col_obj is None:
+        return []
+    from ..tools.model_utils import get_model_type
+    from .img_ops import _col_prims_of
+    from .dff_export import _is_col_primitive_empty
+
+    _, base = get_model_type(col_obj)
+    candidates = list(col_obj.children) + _col_prims_of(
+        prim_index, base, col_obj.name)
+    objects = [col_obj]
+    seen = {col_obj}
+    for obj in candidates:
+        if (obj not in seen and obj.type == 'EMPTY'
+                and obj.parent in (None, col_obj)
+                and _is_col_primitive_empty(obj)):
+            objects.append(obj)
+            seen.add(obj)
+    return objects
+
+
 def _export_model_group(context, directory, base_name, models,
                         skip_dff, skip_col, skip_lod, skip_txd,
                         backend, tri_warnings, skip_cst=True,
                         empty_col=False, txd_merge=False, txd_notes=None,
-                        lod_name=None):
+                        lod_name=None, col_objects=None):
     """Export ONE model group (DFF + LOD + COL + TXD) into ``directory``,
     one file per format named from ``base_name`` (the LOD — ``lod_name``,
     see _lod_file_base).
@@ -497,15 +524,19 @@ def _export_model_group(context, directory, base_name, models,
     # model that needs a COL entry bound to it but no collision.
     col_obj = models['COL']
     col_present = col_obj is not None
+    if col_objects is None:
+        col_objects = [col_obj] if col_present else []
+        if col_present and not empty_col and (not skip_col or not skip_cst):
+            from .img_ops import _col_prim_index
+            col_objects = _col_export_objects(
+                col_obj, _col_prim_index(context.scene.objects))
 
-    # COL (GTA SA COL3) — always written at origin, transform restored.
+    # Writers already strip placement. Keep the scene transforms intact so
+    # loose primitives and children are measured from the same world anchor.
     if (col_present or empty_col) and not skip_col:
         col_path = os.path.join(directory, f"{base_name}.col")
-        original_col_loc = col_obj.location.copy() if col_present else None
         try:
             from .col_export import export_col as inu_export_col, _resolve_col_version
-            if col_present and not empty_col:
-                col_obj.location = (0, 0, 0)
             # Empty COL → bounds from the visual model so GTA doesn't cull it.
             _bref = None
             if empty_col:
@@ -513,7 +544,7 @@ def _export_model_group(context, directory, base_name, models,
                 _bref = [_vis] if _vis else None
             inu_export_col(
                 filepath=col_path,
-                objects=[col_obj] if col_present else [],
+                objects=col_objects,
                 version=_resolve_col_version(context),
                 model_name=base_name,
                 empty=empty_col,
@@ -522,23 +553,16 @@ def _export_model_group(context, directory, base_name, models,
             exported.append(f"{base_name}.col")
         except Exception as e:
             errors.append(f"{base_name}.col: {str(e)}")
-        finally:
-            if col_present and original_col_loc is not None:
-                col_obj.location = original_col_loc
 
-    # CST (collision as Collision File Editor II text format) — same COL
-    # mesh as the .col, written at origin with the transform restored.
+    # CST uses the same collision objects and model-local coordinates as COL.
     if (col_present or empty_col) and not skip_cst:
         cst_path = os.path.join(directory, f"{base_name}.cst")
-        original_cst_loc = col_obj.location.copy() if col_present else None
         try:
             from .cst_export import export_cst as inu_export_cst
             from .col_export import _resolve_col_version
-            if col_present and not empty_col:
-                col_obj.location = (0, 0, 0)
             inu_export_cst(
                 filepath=cst_path,
-                objects=[col_obj] if col_present else [],
+                objects=col_objects,
                 version=_resolve_col_version(context),
                 model_name=base_name,
                 empty=empty_col,
@@ -546,9 +570,6 @@ def _export_model_group(context, directory, base_name, models,
             exported.append(f"{base_name}.cst")
         except Exception as e:
             errors.append(f"{base_name}.cst: {str(e)}")
-        finally:
-            if col_present and original_cst_loc is not None:
-                col_obj.location = original_cst_loc
 
     # TXD (textures from DFF + LOD into one archive per model)
     if (models['DFF'] or models['LOD']) and not skip_txd:
@@ -655,14 +676,27 @@ def run_group_export(context, directory, *, skip_dff, skip_col, skip_lod,
     txd_notes = []
     wm = context.window_manager
 
+    # Index the scene once for the whole batch, including loose primitives
+    # from single-file imports. All folder collision writers share this set.
+    prim_index = {}
+    collect_prims = not empty_col and (not skip_col or not skip_cst)
+    if collect_prims:
+        from .img_ops import _col_prim_index
+        prim_index = _col_prim_index(context.scene.objects)
+    col_sources = {}
+    for base, models in model_groups.items():
+        col_obj = models['COL']
+        col_sources[base] = (_col_export_objects(col_obj, prim_index)
+                             if collect_prims else
+                             [col_obj] if col_obj is not None else [])
+
     # Library COL / shared TXD divert per-group writes into one combined
     # file written after the loop; DFF/LOD still go per-group.
     library_col_objects = []
     if col_library and not skip_col:
         skip_col = True
-        for _base, _models in model_groups.items():
-            if _models['COL']:
-                library_col_objects.append(_models['COL'])
+        for _base in model_groups:
+            library_col_objects.extend(col_sources[_base])
 
     shared_txd_objects = []
     if txd_shared and not skip_txd:
@@ -697,6 +731,7 @@ def run_group_export(context, directory, *, skip_dff, skip_col, skip_lod,
                 skip_dff, skip_col, skip_lod, skip_txd, backend, tri_warnings,
                 skip_cst=skip_cst, empty_col=empty_col, txd_merge=txd_merge,
                 txd_notes=txd_notes,
+                col_objects=col_sources[base_name],
                 lod_name=(_lod_file_base(models, base_name, renamed, lod_hd,
                                          None if skip_lod else tri_warnings)
                           if models['LOD'] else None))
@@ -708,21 +743,13 @@ def run_group_export(context, directory, *, skip_dff, skip_col, skip_lod,
         if col_library and library_col_objects:
             from .col_export import export_col_library, _resolve_col_version
             lib_path = os.path.join(directory, f"{col_library_name}.col")
-            original_locations = {}
             try:
-                for obj in library_col_objects:
-                    original_locations[obj.name] = obj.location.copy()
-                    obj.location = (0, 0, 0)
                 count = export_col_library(lib_path, library_col_objects,
                                            version=_resolve_col_version(context),
                                            empty=empty_col)
                 all_exported.append(f"{col_library_name}.col ({count} records)")
             except Exception as e:
                 all_errors.append(f"{col_library_name}.col: {e}")
-            finally:
-                for obj in library_col_objects:
-                    if obj.name in original_locations:
-                        obj.location = original_locations[obj.name]
 
         # Shared TXD — every texture from every exported mesh into one file.
         if txd_shared and shared_txd_objects:

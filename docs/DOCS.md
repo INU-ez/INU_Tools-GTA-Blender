@@ -1759,6 +1759,8 @@ force: (0, 0, -9.8)
 
 **Grid settings:** columns × rows (default 4×4).
 
+With the INU grid visible, enable the UV snapping magnet and choose **Vertex**. Move selected UVs with **G** to snap to grid intersections or unselected UV vertices within a 12 px radius (scaled with the UI). Hold **Ctrl** to temporarily disable snapping; **X/Y** constrain the axis, numeric input sets an exact distance, **Enter/left-click** confirms, and **Esc/right-click** cancels. Showing the grid does not change Blender's snapping settings. The same snapping works through **G**, the **Move** tool's X/Y/center gizmo handles and its direct mouse drag. Gizmo drags confirm on mouse release; Esc/right-click cancels. Switching off the grid or choosing another snap mode restores the native Move gizmo.
+
 > 💡 **Example — UV grid for a 4×4 atlas:** ground mesh with 16 grass variants in a 4×4 atlas. In Edit Mode select faces → UV Editor → **UV Grid Randomizer** → each face's UV coords land in a random cell of the 16. In the viewport the ground shows natural variety without manual texture assignment.
 
 ### Island Scale

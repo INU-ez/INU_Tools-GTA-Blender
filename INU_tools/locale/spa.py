@@ -3,6 +3,8 @@
 # Values are Spanish translations.
 
 LANG = {
+    "Выделите UV-вершины!": "¡Selecciona vértices UV!",
+    "UV: X/Y — ось; Enter — подтвердить; Esc — отменить": "UV: X/Y — eje; Enter — confirmar; Esc — cancelar",
     "Только пустышки": "Solo vacíos",
     "Скрыть превью всех 2DFX: короны, свет и частицы; оставить пустышки": "Ocultar todas las vistas previas 2DFX: coronas, luces y partículas; mantener los vacíos",
     "Sync импорт": "Importar sync",

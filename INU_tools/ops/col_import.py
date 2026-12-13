@@ -132,6 +132,7 @@ def _create_sphere(sphere, collection, model_name: str, index: int):
     empty.empty_display_size = sphere.radius
     empty.location = (sphere.center.x, sphere.center.y, sphere.center.z)
 
+    empty.inu.type = 'COL'
     empty.inu.col_material = sphere.surface.material
     empty.inu.col_flags = sphere.surface.flags
     empty.inu.col_brightness = sphere.surface.brightness
@@ -165,6 +166,7 @@ def _create_box(box, collection, model_name: str, index: int):
     empty.location = (cx, cy, cz)
     empty.scale    = (half_x, half_y, half_z)
 
+    empty.inu.type = 'COL'
     empty.inu.col_material   = box.surface.material
     empty.inu.col_flags      = box.surface.flags
     empty.inu.col_brightness = box.surface.brightness

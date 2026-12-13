@@ -306,6 +306,7 @@ def test_boxes_only_model_gets_a_mesh_holder():
     assert [b.name for b in boxes] == ['lampx_box_0', 'lampx_box_1']
     for b in boxes:
         assert b.parent is holder and b.empty_display_type == 'CUBE'
+        assert b.inu.type == 'COL'
     # location = centre, scale = half sizes — in the model's space
     assert boxes[0].location == (0.0, 0.0, 1.0)
     assert boxes[0].scale == (1.0, 1.0, 1.0)
@@ -323,6 +324,7 @@ def test_spheres_and_boxes_are_children_of_the_col_mesh():
     assert mesh.name == 'rock_COL' and len(mesh.data.vertices) == 3
     assert [o.name for o in objs[1:]] == ['rock_sphere_0', 'rock_box_0']
     assert all(o.parent is mesh for o in objs[1:])
+    assert all(o.inu.type == 'COL' for o in objs[1:])
     assert len(BPY.data.meshes) == 1      # no holder next to a real mesh
     sphere = objs[1]
     assert sphere.empty_display_type == 'SPHERE'
@@ -370,6 +372,7 @@ def test_single_file_import_keeps_them_loose(monkeypatch):
                                   skip_position_match=True)
     assert [o.name for o in objs] == ['lampx_box_0', 'lampx_box_1']
     assert all(o.parent is None for o in objs)
+    assert all(o.inu.type == 'COL' for o in objs)
     assert not BPY.data.meshes
 
 
