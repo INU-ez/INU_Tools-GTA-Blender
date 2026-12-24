@@ -84,7 +84,7 @@ regions when existing node IDs change; see [Compiled Nodes](docs/DOCS.md#compile
 
 | | |
 |---|---|
-| **Blender** | 2.83 – 5.2 (4.2+ for extensions.blender.org) |
+| **Blender** | 4.2 – 5.2 |
 | **Game** | GTA San Andreas (primary); Vice City and III — experimental |
 | **MTA** | MTA:SA compatible |
 | **OS** | Windows / Linux / macOS |
